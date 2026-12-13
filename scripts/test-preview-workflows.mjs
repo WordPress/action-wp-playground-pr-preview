@@ -335,6 +335,175 @@ test('legacy source checks receive the same PR and commit inputs used for upload
   assert.match(downloadStep, /COMMIT_SHA: \$\{\{ inputs.commit-sha \}\}/);
 });
 
+const closedPrStep = 'Remove assets of closed pull requests';
+const closedPrPaths = [
+  { label: 'legacy helper', source: exposeArtifactAction, upload: 'Upload artifact to release', defaultOff: /remove-closed-pr-artifacts:\n(?: +.+\n)*? +default: 'false'\n/, asset: (n, sha) => `pr-${n}-${sha}.zip`, other: (n, sha) => `pr-${n}-${sha}-plugin.zip` },
+  { label: 'publish workflow', source: publishWorkflow, upload: 'Upload zips and resolve URLs', defaultOff: /remove-closed-pr-artifacts:\n(?: +.+\n)*? +type: boolean\n +default: false\n/, asset: (n, sha) => `pr-${n}-${sha}-plugin.zip`, other: (n, sha) => `pr-${n}-${sha}.zip` },
+];
+
+for (const { label, source, upload, defaultOff } of closedPrPaths) {
+  test(`${label} offers closed PR asset removal as an opt-in step before the upload`, () => {
+    assert.match(source, defaultOff);
+    const removal = source.indexOf(`- name: ${closedPrStep}\n`);
+    assert.notEqual(removal, -1, `${closedPrStep} step not found`);
+    assert.ok(removal < source.indexOf(`- name: ${upload}\n`), 'removal must run before the upload');
+  });
+}
+
+test('closed PR asset removal is gated and validated on both paths', () => {
+  assert.match(exposeArtifactAction, new RegExp(`- name: ${closedPrStep}\\n +if: \\$\\{\\{ inputs.remove-closed-pr-artifacts != 'false' \\}\\}`));
+  // A boolean input, like blueprint-from-artifact: callers write `true`, and GitHub checks the type.
+  assert.match(publishWorkflow, new RegExp(`- name: ${closedPrStep}\\n +if: env.SKIP != '1' && inputs.remove-closed-pr-artifacts\\n`));
+  const result = runClosedPrStep(exposeArtifactAction, { REMOVE_CLOSED_PR_ARTIFACTS: 'yes' });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /remove-closed-pr-artifacts must be 'true' or 'false'/);
+  assert.deepEqual(result.calls, []);
+});
+
+for (const { label, source, asset, other } of closedPrPaths) {
+  test(`${label} deletes only matching assets of closed PRs, oldest first, never the current PR`, () => {
+    const a = 'a'.repeat(40);
+    const result = runClosedPrStep(source, {}, {
+      states: { 5: 'MERGED', 6: 'CLOSED', 7: 'OPEN', 17: 'CLOSED' },
+      assets: [
+        [11, asset(17, a)], [12, asset(5, a)], [13, asset(6, a)], [14, asset(7, a)],
+        [15, asset(8, a)], [16, other(5, a)], [17, asset('05', a)], [18, asset(5, 'abc')], [19, 'notes.txt'],
+      ],
+      order: [13, 12],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(result.deleted, [13, 12]);
+    assert.deepEqual(result.lookups, [[5, 6, 7, 8]]);
+    assert.match(result.stdout, /Keeping assets for #8: not a pull request in example\/source/);
+  });
+}
+
+test('legacy helper reads PR states from the artifact source repository and deletes from the release repository', () => {
+  const result = runClosedPrStep(exposeArtifactAction, { ARTIFACT_SOURCE_REPOSITORY: 'other/builds' }, {
+    states: { 5: 'CLOSED' }, assets: [[12, `pr-5-${'a'.repeat(40)}.zip`]],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.calls.map(call => call.map(arg => arg.startsWith('query=') ? 'query=' : arg)), [
+    ['release', 'view', 'ci-artifacts', '--repo', 'example/releases', '--json', 'assets'],
+    ['api', 'graphql', '-f', 'query=', '-f', 'owner=other', '-f', 'name=builds'],
+    ['api', '--method', 'DELETE', '/repos/example/releases/releases/assets/12'],
+  ]);
+});
+
+test('closed PR asset removal batches PR lookups by 100 and caps deletions per run', () => {
+  const assets = Array.from({ length: 250 }, (_, i) => [1000 + i, `pr-${i + 1}-${'a'.repeat(40)}.zip`]);
+  const states = Object.fromEntries(assets.map((_, i) => [i + 1, 'CLOSED']));
+  const result = runClosedPrStep(exposeArtifactAction, { PR_NUMBER: '999' }, { states, assets, order: assets.map(([id]) => id).reverse() });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(result.lookups.map(batch => batch.length), [100, 100, 50]);
+  assert.deepEqual(result.deleted, Array.from({ length: 20 }, (_, i) => 1249 - i));
+  assert.match(result.stdout, /250 asset\(s\) belong to closed pull requests; removing up to 20/);
+});
+
+for (const { label, source, asset } of closedPrPaths) {
+  test(`${label} fails when a closed PR asset cannot be deleted`, () => {
+    const result = runClosedPrStep(source, {}, {
+      states: { 5: 'CLOSED', 6: 'MERGED', 7: 'CLOSED' },
+      assets: [[12, asset(5, 'a'.repeat(40))], [13, asset(6, 'a'.repeat(40))], [14, asset(7, 'a'.repeat(40))]],
+      deleteErrors: { 12: 'gh: Server Error (HTTP 500)', 13: 'gh: Not Found (HTTP 404)' },
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, new RegExp(`::error::Failed to delete release asset: ${asset(5, 'a'.repeat(40))}`));
+    assert.match(result.stdout, new RegExp(`Already deleted: ${asset(6, 'a'.repeat(40))}`));
+    assert.deepEqual(result.deleted, [12, 13, 14]);
+  });
+
+  test(`${label} deletes nothing when a PR lookup fails`, () => {
+    const result = runClosedPrStep(source, {}, {
+      states: { 5: 'CLOSED' }, assets: [[12, asset(5, 'a'.repeat(40))]], lookupError: 'RATE_LIMITED',
+    });
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /Pull request lookup in example\/source failed/);
+    assert.deepEqual(result.deleted, []);
+  });
+}
+
+test('README documents closed PR asset removal', () => {
+  assert.match(readme, /\| `remove-closed-pr-artifacts` \| no \| `false` \|/);
+  assert.match(readme, /Preview buttons in those PRs stop working/);
+});
+
+function runClosedPrStep(source, envOverrides, fixture = { assets: [] }) {
+  const step = source.match(new RegExp(`\\n( +)- name: ${closedPrStep}\\n([\\s\\S]*?)(?=\\n\\1- name: |$)`));
+  assert.ok(step, `${closedPrStep} step not found`);
+  const script = step[2].match(/run: \|\n([\s\S]*)/)[1].replace(new RegExp(`^ {${step[1].length + 4}}`, 'gm'), '');
+  const directory = mkdtempSync(join(tmpdir(), 'closed-pr-assets-'));
+  try {
+    mkdirSync(join(directory, 'bin'));
+    const env = {
+      ...process.env,
+      PATH: `${join(directory, 'bin')}:${process.env.PATH}`,
+      GITHUB_REPOSITORY: 'example/source',
+      RELEASE_REPOSITORY: 'example/releases',
+      RELEASE_TAG: 'ci-artifacts',
+      PR_NUMBER: '17',
+      REMOVE_CLOSED_PR_ARTIFACTS: 'true',
+      TEST_FIXTURE: join(directory, 'fixture.json'),
+      TEST_GH_CALLS: join(directory, 'gh-calls'),
+      ...envOverrides,
+    };
+    // Give assets increasing timestamps in the order listed, unless an order is given.
+    const order = fixture.order ?? fixture.assets.map(([id]) => id);
+    writeFileSync(env.TEST_FIXTURE, JSON.stringify({
+      ...fixture,
+      assets: fixture.assets.map(([id, name]) => ({
+        name, apiUrl: `https://api.github.com/repos/example/releases/releases/assets/${id}`,
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, order.includes(id) ? order.indexOf(id) : 1000 + id)).toISOString(),
+      })),
+    }));
+    writeFileSync(env.TEST_GH_CALLS, '');
+    writeFileSync(join(directory, 'bin', 'gh'), `#!/usr/bin/env node
+const fs = require('fs');
+const args = process.argv.slice(2);
+fs.appendFileSync(process.env.TEST_GH_CALLS, JSON.stringify(args) + '\\n');
+const fixture = JSON.parse(fs.readFileSync(process.env.TEST_FIXTURE, 'utf8'));
+if (args[0] === 'release' && args[1] === 'view') {
+  console.log(JSON.stringify({ assets: fixture.assets }));
+} else if (args[0] === 'api' && args[1] === 'graphql') {
+  if (fixture.lookupError) {
+    console.log(JSON.stringify({ errors: [{ type: fixture.lookupError, message: 'lookup failed' }] }));
+    console.error('gh: lookup failed');
+    process.exit(1);
+  }
+  const repository = {};
+  const errors = [];
+  for (const [, alias, number] of args.find(arg => arg.startsWith('query=')).matchAll(/(pr\\d+): pullRequest\\(number: (\\d+)\\)/g)) {
+    const state = (fixture.states || {})[number];
+    repository[alias] = state ? { state } : null;
+    if (!state) errors.push({ type: 'NOT_FOUND', path: ['repository', alias], message: 'Could not resolve to a PullRequest' });
+  }
+  console.log(JSON.stringify({ data: { repository }, ...(errors.length ? { errors } : {}) }));
+  process.exit(errors.length ? 1 : 0);
+} else if (args[0] === 'api' && args[1] === '--method' && args[2] === 'DELETE') {
+  const error = (fixture.deleteErrors || {})[args[3].split('/').pop()];
+  if (error) {
+    console.error(error);
+    process.exit(1);
+  }
+} else {
+  console.error('Unexpected gh call: ' + args.join(' '));
+  process.exit(1);
+}
+`, { mode: 0o755 });
+    const result = spawnSync('bash', ['-c', script], { cwd: directory, env, encoding: 'utf8' });
+    const calls = readFileSync(env.TEST_GH_CALLS, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+    return {
+      ...result,
+      calls,
+      deleted: calls.filter(call => call[2] === 'DELETE').map(call => Number(call[3].split('/').pop())),
+      lookups: calls.filter(call => call[1] === 'graphql').map(call =>
+        [...call.find(arg => arg.startsWith('query=')).matchAll(/pullRequest\(number: (\d+)\)/g)].map(match => Number(match[1]))),
+    };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 function runLegacyPublication(run) {
   let result;
   for (const [, name] of exposeArtifactAction.matchAll(/^    - name: (.+)$/gm)) {

@@ -48,6 +48,13 @@ on:
         required: false
         type: string
         default: 'ci-artifacts'
+      remove-closed-pr-artifacts:
+        description: |
+          When `true`, delete this release's zips for closed or merged pull
+          requests before uploading, oldest first and at most 20 per run.
+        required: false
+        type: boolean
+        default: false
       mode:
         description: '`append-to-description` or `comment`.'
         required: false
@@ -256,6 +263,94 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
             --notes "Automated prerelease for WordPress Playground CI artifacts"
+
+      - name: Remove assets of closed pull requests
+        if: env.SKIP != '1' && inputs.remove-closed-pr-artifacts
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          PR_NUMBER: ${{ steps.meta.outputs.pr-number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          export RELEASE_REPO="$GITHUB_REPOSITORY" PR_REPO="$GITHUB_REPOSITORY"
+          python3 <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          # Only names this workflow uploads. Other assets on the release are left alone.
+          pattern = re.compile(r'pr-([1-9][0-9]*)-[0-9a-f]{40}-[A-Za-z0-9_-]+\.zip')
+          # A few deletions make room for the next upload. The cap keeps a large
+          # backlog (a release holds up to 1000 assets) from using much of the
+          # token's hourly API limit in one run. Later runs delete the rest.
+          limit = 20
+          release_repo = os.environ['RELEASE_REPO']
+          pr_repo = os.environ['PR_REPO']
+          current = os.environ['PR_NUMBER']
+          if not re.fullmatch('[1-9][0-9]*', current):
+              raise SystemExit('pr-number must be a positive integer')
+
+          # The release response lists all of its assets, so there are no pages.
+          release = json.loads(subprocess.check_output([
+              'gh', 'release', 'view', os.environ['RELEASE_TAG'],
+              '--repo', release_repo, '--json', 'assets',
+          ]))
+          assets = {}
+          for asset in release['assets']:
+              match = pattern.fullmatch(asset['name'])
+              if match and match[1] != current:
+                  assets.setdefault(match[1], []).append(asset)
+          numbers = sorted(assets, key=int)
+          print(f'Checking {len(numbers)} pull request(s) in {pr_repo}')
+
+          owner, name = pr_repo.split('/')
+          closed = []
+          for start in range(0, len(numbers), 100):
+              batch = numbers[start:start + 100]
+              fields = ' '.join(f'pr{n}: pullRequest(number: {n}) {{ state }}' for n in batch)
+              query = 'query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { ' + fields + ' } }'
+              lookup = subprocess.run([
+                  'gh', 'api', 'graphql', '-f', f'query={query}', '-f', f'owner={owner}', '-f', f'name={name}',
+              ], capture_output=True, text=True)
+              try:
+                  response = json.loads(lookup.stdout)
+              except ValueError:
+                  response = {}
+              repository = (response.get('data') or {}).get('repository')
+              # gh exits with an error when a number is not a pull request. That
+              # NOT_FOUND case is expected; any other error stops the step.
+              if repository is None or any(error.get('type') != 'NOT_FOUND' for error in response.get('errors') or []):
+                  raise SystemExit(f'Pull request lookup in {pr_repo} failed: {lookup.stderr.strip()}')
+              for n in batch:
+                  pr = repository.get(f'pr{n}')
+                  if pr is None:
+                      print(f'Keeping assets for #{n}: not a pull request in {pr_repo}')
+                  elif pr['state'] in ('CLOSED', 'MERGED'):
+                      closed.extend(assets[n])
+
+          closed.sort(key=lambda asset: asset['createdAt'])
+          print(f'{len(closed)} asset(s) belong to closed pull requests; removing up to {limit}')
+          failed = False
+          for asset in closed[:limit]:
+              asset_id = asset['apiUrl'].rsplit('/', 1)[-1]
+              if not re.fullmatch('[0-9]+', asset_id):
+                  raise SystemExit(f'Unexpected asset URL: {asset["apiUrl"]}')
+              deletion = subprocess.run([
+                  'gh', 'api', '--method', 'DELETE', f'/repos/{release_repo}/releases/assets/{asset_id}',
+              ], capture_output=True, text=True)
+              if deletion.returncode == 0:
+                  print(f'Deleted: {asset["name"]}')
+              elif 'HTTP 404' in deletion.stderr:
+                  # A concurrent run for another pull request deleted it first.
+                  print(f'Already deleted: {asset["name"]}')
+              else:
+                  print(f'::error::Failed to delete release asset: {asset["name"]}: {deletion.stderr.strip()}')
+                  failed = True
+          if failed:
+              raise SystemExit(1)
+          PY
 
       - name: Upload zips and resolve URLs
         id: urls
