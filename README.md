@@ -669,6 +669,7 @@ Runs in the privileged `workflow_run` context, exposes the artifact bundle's zip
 | `blueprint-from-artifact` | one of three‡ | `false` | When `true`, read `blueprint.json` from the artifact bundle (requires `blueprint-from-build:` on the build side). |
 | `artifacts-to-keep` | no | `2` | Positive integer number of distinct PR commits worth of zips to keep on the release. Older zips for the same PR get pruned. Set to `keep-all` to disable cleanup. |
 | `release-tag` | no | `ci-artifacts` | Tag used to host artifacts publicly. Auto-created as a prerelease on first use. |
+| `remove-closed-pr-artifacts` | no | `false` | Set to `true` to delete the zips of closed and merged PRs before each upload, at most 20 per run. |
 | `mode` | no | `append-to-description` | `append-to-description` or `comment`. |
 
 ‡ Provide exactly one of `blueprint`, `kind`, `blueprint-from-artifact`. The publish workflow validates this and fails loudly if zero or two are set.
@@ -728,6 +729,7 @@ Available in `description-template` and `comment-template` strings (case-insensi
   Add any project-specific exclusions, such as `node_modules`, before using this in your build.
 - **Base-ref diffs need enough history.** The default checkout is shallow (depth 1). Set `fetch-depth: 0` to fetch full history and avoid missing merge bases. If you use a shallow fetch instead, it must include the PR's merge base.
 - **The `ci-artifacts` release is shared across all PRs.** Each PR's zips are unique (`pr-<N>-<SHA>-<name>.zip`); cleanup keeps the N most recent commit-sets per PR.
+- **Zips of closed PRs stay on the release unless you remove them.** A release holds at most 1000 assets, and uploads fail once it is full. Set `remove-closed-pr-artifacts: true` to delete the zips of closed and merged PRs before each upload, oldest first and at most 20 per run. The Preview buttons in those PRs stop working once their zips are removed. The legacy `expose-artifact-on-public-url` helper accepts the same input.
 - **`artifacts-to-keep` must be a positive integer or `keep-all`.** `0`, negative numbers, and arbitrary strings fail before any release assets are uploaded.
 - **`workflow_run`-triggered workflows always read their YAML from the default branch.** Workflow changes on a PR branch don't take effect until merged. Test publish-side changes on a scratch repo first.
 - **Private repositories are not supported by the default setup.** Playground runs in the user's browser and needs unauthenticated download URLs. `git:directory` and release assets in private repositories both require authentication that Playground does not have. Make the repository public or self-host the ZIP.
