@@ -223,7 +223,7 @@ When you need more than "install this plugin," provide a full Blueprint via `blu
             "pluginData": {
               "resource": "git:directory",
               "url": "https://github.com/${{ github.repository }}.git",
-              "ref": "${{ github.event.pull_request.head.ref }}",
+              "ref": "refs/pull/${{ github.event.pull_request.number }}/head",
               "path": "/"
             },
             "options": { "activate": true } },

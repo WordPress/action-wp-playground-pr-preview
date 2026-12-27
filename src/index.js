@@ -93,6 +93,8 @@ const githubLib = require('@actions/github');
   const archiveBranchSegment = headRef.replace(/[^0-9A-Za-z]/g, '-');
   const repoArchiveRoot = `${repoName}-${archiveBranchSegment}`;
   const repoGitUrl = `https://github.com/${repoFullName}.git`;
+  // A fork's branch is not in this repository, but GitHub keeps refs/pull/N/head here.
+  const gitRef = pr.head.repo?.full_name === repoFullName ? headRef : `refs/pull/${prNumber}/head`;
 
   const normalizePath = (path) => {
     const raw = (path || '').trim();
@@ -129,7 +131,7 @@ const githubLib = require('@actions/github');
   		pluginData: {
   		  resource: 'git:directory',
   		  url: repoGitUrl,
-  		  ref: headRef,
+  		  ref: gitRef,
   		  path: normalizePath(pluginPath) || "/"
   		},
   		options: {
@@ -146,7 +148,7 @@ const githubLib = require('@actions/github');
   		themeData: {
   		  resource: 'git:directory',
   		  url: repoGitUrl,
-  		  ref: headRef,
+  		  ref: gitRef,
   		  path: normalizePath(themePath) || "/"
   		},
   		options: {
