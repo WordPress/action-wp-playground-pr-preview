@@ -31929,6 +31929,8 @@ const githubLib = __nccwpck_require__(3228);
   const archiveBranchSegment = headRef.replace(/[^0-9A-Za-z]/g, '-');
   const repoArchiveRoot = `${repoName}-${archiveBranchSegment}`;
   const repoGitUrl = `https://github.com/${repoFullName}.git`;
+  // A fork's branch is not in this repository, but GitHub keeps refs/pull/N/head here.
+  const gitRef = pr.head.repo?.full_name === repoFullName ? headRef : `refs/pull/${prNumber}/head`;
 
   const normalizePath = (path) => {
     const raw = (path || '').trim();
@@ -31965,7 +31967,7 @@ const githubLib = __nccwpck_require__(3228);
   		pluginData: {
   		  resource: 'git:directory',
   		  url: repoGitUrl,
-  		  ref: headRef,
+  		  ref: gitRef,
   		  path: normalizePath(pluginPath) || "/"
   		},
   		options: {
@@ -31982,7 +31984,7 @@ const githubLib = __nccwpck_require__(3228);
   		themeData: {
   		  resource: 'git:directory',
   		  url: repoGitUrl,
-  		  ref: headRef,
+  		  ref: gitRef,
   		  path: normalizePath(themePath) || "/"
   		},
   		options: {

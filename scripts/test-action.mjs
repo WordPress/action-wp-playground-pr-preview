@@ -117,8 +117,24 @@ test('template markup, URLs, the button, and code-formatted plugin slugs keep th
   assert.ok(rendered.endsWith('`my-plugin`'));
 });
 
+for (const [label, headRepo, ref] of [
+  ['a fork pull request', { full_name: 'contributor/plugin' }, 'refs/pull/7/head'],
+  ['a same-repository pull request', { full_name: 'example/plugin' }, 'feature'],
+  ['a pull request whose fork was deleted', null, 'refs/pull/7/head'],
+]) {
+  for (const prNumber of ['', '7']) {
+    test(`the automatic blueprint loads the code of ${label}${prNumber ? ' with pr-number' : ''}`, async () => {
+      const result = await runAction({ headRepo, inputs: { 'theme-path': 'theme', 'pr-number': prNumber } });
+      assert.deepEqual(result.errors, []);
+      const { steps } = JSON.parse(result.outputs['blueprint-json']);
+      const expected = ['https://github.com/example/plugin.git', ref];
+      assert.deepEqual(steps.map(step => step.pluginData || step.themeData).map(data => [data.url, data.ref]), [expected, expected]);
+    });
+  }
+}
+
 async function runAction(options = {}) {
-  const { comments = [], inputs = {}, body = '', title = 'Add a setting', headRef = 'feature', baseRef = 'main', viewerError } = options;
+  const { comments = [], inputs = {}, body = '', title = 'Add a setting', headRef = 'feature', baseRef = 'main', headRepo, viewerError } = options;
   const viewerId = Object.hasOwn(options, 'viewerId') ? options.viewerId : 101;
   const calls = [];
   const outputs = {};
@@ -149,7 +165,7 @@ async function runAction(options = {}) {
     setOutput: (name, value) => { outputs[name] = value; },
     setFailed: message => { errors.push(message); },
   };
-  const pr = { number: 7, title, body, head: { ref: headRef, sha: 'a'.repeat(40) }, base: { ref: baseRef } };
+  const pr = { number: 7, title, body, head: { ref: headRef, sha: 'a'.repeat(40), repo: headRepo }, base: { ref: baseRef } };
   const context = { payload: {
     repository: { owner: { login: 'example' }, name: 'plugin', full_name: 'example/plugin' },
     pull_request: inputs['pr-number'] ? undefined : pr,
